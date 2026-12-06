@@ -47,43 +47,33 @@ pub fn build(config: &options::BuildConfig) -> Result<assets::AssetManifest> {
 
     // These steps depend on the wasm build's outputs, but not on one another. Run them together
     // so asset copying and native CSS extraction can overlap wasm-bindgen and wasm optimization.
-    let (wasm_outputs, asset_manifest, raw_css) = run_parallel(
-        || -> Result<_> {
-            let (wasm_file, js_file) = wasm_js::wasm_bindgen(config, &source_wasm_file)?;
-            if config.profile == options::BuildProfile::Release {
-                let rename_map = wasm_js::optimize_wasm(&wasm_file)?;
-                wasm_js::minimize_js(&js_file, rename_map)?;
-            }
+    let wasm_task = || build_wasm_outputs(config, &source_wasm_file);
+    let asset_task = || assets::collect_macro_output(config);
+    let css_task = || {
+        if config.ssg {
+            css::extract_css().map(Some)
+        } else {
+            Ok(None)
+        }
+    };
 
-            let wasm_file = cache_bust_file(config, wasm_file)?;
-            let js_file = cache_bust_file(config, js_file)?;
+    let (wasm_outputs, asset_manifest, raw_css) = std::thread::scope(|scope| {
+        let wasm_task = scope.spawn(wasm_task);
+        let asset_task = scope.spawn(asset_task);
+        let css_task = scope.spawn(css_task);
 
-            // Parse wasm file once for both sourcemap and CSS optimization.
-            let wasm_parse_result = if config.profile == options::BuildProfile::Dev || config.ssg {
-                Some(wasm_parser::parse_wasm_file(&wasm_file)?)
-            } else {
-                None
-            };
+        let wasm_outputs = wasm_task
+            .join()
+            .map_err(|_| anyhow!("Wasm build task panicked"))??;
+        let asset_manifest = asset_task
+            .join()
+            .map_err(|_| anyhow!("Asset collection task panicked"))??;
+        let raw_css = css_task
+            .join()
+            .map_err(|_| anyhow!("CSS extraction task panicked"))??;
 
-            if config.profile == options::BuildProfile::Dev {
-                uwuln!("🗺️ Generating source map", bright_blue);
-                let parse_result = wasm_parse_result
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Wasm parse result missing for sourcemap generation"))?;
-                sourcemap::create_sourcemap(&wasm_file, parse_result)?;
-            }
-
-            Ok((wasm_file, js_file, wasm_parse_result))
-        },
-        || assets::collect_macro_output(config),
-        || {
-            if config.ssg {
-                css::extract_css().map(Some)
-            } else {
-                Ok(None)
-            }
-        },
-    )?;
+        Ok::<_, anyhow::Error>((wasm_outputs, asset_manifest, raw_css))
+    })?;
 
     let (wasm_file, js_file, wasm_parse_result) = wasm_outputs;
     let css_file = if let Some(raw_css) = raw_css {
@@ -105,34 +95,36 @@ pub fn build(config: &options::BuildConfig) -> Result<assets::AssetManifest> {
     Ok(asset_manifest)
 }
 
-/// Run three independent build tasks at the same time and preserve task errors.
-fn run_parallel<A, B, C>(
-    first: impl FnOnce() -> Result<A> + Send,
-    second: impl FnOnce() -> Result<B> + Send,
-    third: impl FnOnce() -> Result<C> + Send,
-) -> Result<(A, B, C)>
-where
-    A: Send,
-    B: Send,
-    C: Send,
-{
-    std::thread::scope(|scope| {
-        let first = scope.spawn(first);
-        let second = scope.spawn(second);
-        let third = scope.spawn(third);
+/// Build and post-process the wasm and js files, including optional source map parsing.
+fn build_wasm_outputs(
+    config: &options::BuildConfig,
+    source_wasm_file: &PathBuf,
+) -> Result<(PathBuf, PathBuf, Option<wasm_parser::WasmParseResult>)> {
+    let (wasm_file, js_file) = wasm_js::wasm_bindgen(config, source_wasm_file)?;
+    if config.profile == options::BuildProfile::Release {
+        let rename_map = wasm_js::optimize_wasm(&wasm_file)?;
+        wasm_js::minimize_js(&js_file, rename_map)?;
+    }
 
-        let first = first
-            .join()
-            .map_err(|_| anyhow!("Wasm build task panicked"))??;
-        let second = second
-            .join()
-            .map_err(|_| anyhow!("Asset collection task panicked"))??;
-        let third = third
-            .join()
-            .map_err(|_| anyhow!("CSS extraction task panicked"))??;
+    let wasm_file = cache_bust_file(config, wasm_file)?;
+    let js_file = cache_bust_file(config, js_file)?;
 
-        Ok((first, second, third))
-    })
+    // Parse wasm file once for both sourcemap and CSS optimization.
+    let wasm_parse_result = if config.profile == options::BuildProfile::Dev || config.ssg {
+        Some(wasm_parser::parse_wasm_file(&wasm_file)?)
+    } else {
+        None
+    };
+
+    if config.profile == options::BuildProfile::Dev {
+        uwuln!("🗺️ Generating source map", bright_blue);
+        let parse_result = wasm_parse_result
+            .as_ref()
+            .ok_or_else(|| anyhow!("Wasm parse result missing for sourcemap generation"))?;
+        sourcemap::create_sourcemap(&wasm_file, parse_result)?;
+    }
+
+    Ok((wasm_file, js_file, wasm_parse_result))
 }
 
 /// Generate the html file to be used
