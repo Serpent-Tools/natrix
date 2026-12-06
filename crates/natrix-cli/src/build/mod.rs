@@ -44,7 +44,63 @@ pub fn build(config: &options::BuildConfig) -> Result<assets::AssetManifest> {
     std::fs::create_dir_all(&config.dist).context("Creating dist")?;
 
     let source_wasm_file = wasm_js::build_wasm(config).context("Building wasm")?;
-    let (wasm_file, js_file) = wasm_js::wasm_bindgen(config, &source_wasm_file)?;
+
+    // These steps depend on the wasm build's outputs, but not on one another. Run them together
+    // so asset copying and native CSS extraction can overlap wasm-bindgen and wasm optimization.
+    let wasm_task = || build_wasm_outputs(config, &source_wasm_file);
+    let asset_task = || assets::collect_macro_output(config);
+    let css_task = || {
+        if config.ssg {
+            css::extract_css().map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+
+    let (wasm_outputs, asset_manifest, raw_css) = std::thread::scope(|scope| {
+        let wasm_task = scope.spawn(wasm_task);
+        let asset_task = scope.spawn(asset_task);
+        let css_task = scope.spawn(css_task);
+
+        let wasm_outputs = wasm_task
+            .join()
+            .map_err(|_| anyhow!("Wasm build task panicked"))??;
+        let asset_manifest = asset_task
+            .join()
+            .map_err(|_| anyhow!("Asset collection task panicked"))??;
+        let raw_css = css_task
+            .join()
+            .map_err(|_| anyhow!("CSS extraction task panicked"))??;
+
+        Ok::<_, anyhow::Error>((wasm_outputs, asset_manifest, raw_css))
+    })?;
+
+    let (wasm_file, js_file, wasm_parse_result) = wasm_outputs;
+    let css_file = if let Some(raw_css) = raw_css {
+        let parse_result = wasm_parse_result
+            .as_ref()
+            .ok_or_else(|| anyhow!("Wasm parse result missing for CSS optimization"))?;
+        let css_file = css::write_css(config, parse_result, raw_css)?;
+        Some(cache_bust_file(config, css_file)?)
+    } else {
+        None
+    };
+
+    generate_html(config, &wasm_file, &js_file, css_file)?;
+
+    print!("📦 ");
+    uwu!("Result in", bright_blue);
+    uwuln!(config.dist.display(), cyan);
+
+    Ok(asset_manifest)
+}
+
+/// Build and post-process the wasm and js files, including optional source map parsing.
+fn build_wasm_outputs(
+    config: &options::BuildConfig,
+    source_wasm_file: &PathBuf,
+) -> Result<(PathBuf, PathBuf, Option<wasm_parser::WasmParseResult>)> {
+    let (wasm_file, js_file) = wasm_js::wasm_bindgen(config, source_wasm_file)?;
     if config.profile == options::BuildProfile::Release {
         let rename_map = wasm_js::optimize_wasm(&wasm_file)?;
         wasm_js::minimize_js(&js_file, rename_map)?;
@@ -53,7 +109,7 @@ pub fn build(config: &options::BuildConfig) -> Result<assets::AssetManifest> {
     let wasm_file = cache_bust_file(config, wasm_file)?;
     let js_file = cache_bust_file(config, js_file)?;
 
-    // Parse wasm file once for both sourcemap and CSS optimization
+    // Parse wasm file once for both sourcemap and CSS optimization.
     let wasm_parse_result = if config.profile == options::BuildProfile::Dev || config.ssg {
         Some(wasm_parser::parse_wasm_file(&wasm_file)?)
     } else {
@@ -68,26 +124,7 @@ pub fn build(config: &options::BuildConfig) -> Result<assets::AssetManifest> {
         sourcemap::create_sourcemap(&wasm_file, parse_result)?;
     }
 
-    let asset_manifest = assets::collect_macro_output(config)?;
-
-    let css_file = if config.ssg {
-        let parse_result = wasm_parse_result
-            .as_ref()
-            .ok_or_else(|| anyhow!("Wasm parse result missing for CSS optimization"))?;
-        let css_file = css::collect_css(config, parse_result)?;
-        let css_file = cache_bust_file(config, css_file)?;
-        Some(css_file)
-    } else {
-        None
-    };
-
-    generate_html(config, &wasm_file, &js_file, css_file)?;
-
-    print!("📦 ");
-    uwu!("Result in", bright_blue);
-    uwuln!(config.dist.display(), cyan);
-
-    Ok(asset_manifest)
+    Ok((wasm_file, js_file, wasm_parse_result))
 }
 
 /// Generate the html file to be used
