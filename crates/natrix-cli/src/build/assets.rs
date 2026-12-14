@@ -34,16 +34,42 @@ pub fn collect_macro_output(config: &options::BuildConfig) -> Result<AssetManife
 /// Copy asset manifest to dist folder
 pub fn copy_assets_to_dist(config: &options::BuildConfig, manifest: &AssetManifest) -> Result<()> {
     let spinner = utils::create_spinner("📂 Copying Assets")?;
-    for (wanted_url, file) in &manifest.mapping {
-        let target_file = config.dist.join(wanted_url);
-        if let Err(err) = fs::copy(file, target_file) {
-            spinner.finish();
-            return Err(err.into());
+
+    let entries: Vec<(&PathBuf, PathBuf)> = manifest
+        .mapping
+        .iter()
+        .map(|(wanted_url, file)| (file, config.dist.join(wanted_url)))
+        .collect();
+
+    let thread_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(entries.len().max(1));
+    let chunk_size = entries.len().div_ceil(thread_count).max(1);
+
+    let result: Result<()> = std::thread::scope(|scope| {
+        let handles: Vec<_> = entries
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    for (file, target_file) in chunk {
+                        fs::copy(file, target_file)?;
+                    }
+                    Ok::<(), std::io::Error>(())
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow!("Asset copy thread panicked"))??;
         }
-    }
+        Ok(())
+    });
 
     spinner.finish();
-    Ok(())
+    result
 }
 
 /// Collect the `.asset` files into a asset manifest
@@ -70,4 +96,43 @@ pub fn get_macro_output_files(
         .flatten()
         .flat_map(|folder| fs::read_dir(folder.path()).into_iter().flatten().flatten())
         .map(|entry| entry.path()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_assets_to_dist_copies_all_files() {
+        let base = std::env::temp_dir().join(format!("natrix-asset-test-{}", std::process::id()));
+        let src = base.join("src");
+        let dist = base.join("dist");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dist).unwrap();
+
+        let mut mapping = HashMap::new();
+        for i in 0..50 {
+            let path = src.join(format!("file{i}.txt"));
+            fs::write(&path, format!("content {i}")).unwrap();
+            mapping.insert(format!("file{i}.txt"), path);
+        }
+
+        let config = options::BuildConfig {
+            profile: options::BuildProfile::Dev,
+            dist: dist.clone(),
+            temp_dir: base.join("temp"),
+            live_reload: None,
+            cache_bust: options::CacheBustOption::None,
+            base_path: "/".into(),
+            invalidate_cache: false,
+            ssg: false,
+        };
+        copy_assets_to_dist(&config, &AssetManifest { mapping }).unwrap();
+
+        for i in 0..50 {
+            let copied = fs::read_to_string(dist.join(format!("file{i}.txt"))).unwrap();
+            assert_eq!(copied, format!("content {i}"));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 }
